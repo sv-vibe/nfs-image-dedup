@@ -1,3 +1,5 @@
+#include "dedup.h"
+
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -68,8 +70,37 @@ int probe(const std::string& directory) {
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--probe") == 0 && argv[2][0] != '\0')
         return probe(argv[2]);
-    const bool help = argc == 2 && std::strcmp(argv[1], "--help") == 0;
-    (help ? std::cout : std::cerr) << "Usage: nfs-image-dedup --probe DIR\n"
-        << "Test whole-file reflink support using two temporary files in DIR.\n";
-    return help ? 0 : 2;
+    const char* usage =
+        "Usage: nfs-image-dedup [--dry-run | --apply] [--jobs N] [--] DIR...\n"
+        "       nfs-image-dedup --probe DIR\n"
+        "Default: report exact duplicates with 16 workers. Use --apply only on a quiescent tree.\n";
+    if (argc == 2 && std::strcmp(argv[1], "--help") == 0) {
+        std::cout << usage;
+        return 0;
+    }
+    unsigned jobs = 16;
+    std::vector<std::string> roots;
+    bool apply = false, dry_run = false, options = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (options && arg == "--") options = false;
+        else if (options && arg == "--apply") apply = true;
+        else if (options && arg == "--dry-run") dry_run = true;
+        else if (options && arg == "--jobs" && i + 1 < argc) {
+            char* end;
+            const long n = std::strtol(argv[++i], &end, 10);
+            if (*end || n < 1 || n > 128) { std::cerr << "--jobs requires 1..128\n"; return 2; }
+            jobs = static_cast<unsigned>(n);
+        } else if (arg.empty() || (options && arg[0] == '-')) {
+            std::cerr << usage;
+            return 2;
+        } else roots.push_back(arg);
+    }
+    if (roots.empty() || (apply && dry_run)) { std::cerr << usage; return 2; }
+    try {
+        return deduplicate(roots, jobs, apply);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
 }
