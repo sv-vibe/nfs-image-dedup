@@ -1,11 +1,15 @@
 #include "dedup.h"
+#include "permissions.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <future>
@@ -53,10 +57,66 @@ struct Run {
     std::atomic<uint64_t> bytes{0};
     size_t errors = 0, duplicates = 0, cloned = 0;
     std::mutex output;
-    Run(unsigned threads, bool write) : jobs(threads), apply(write) {}
+    const bool show_progress;
+    std::atomic<size_t> completed{0}, scanned_images{0};
+    const char* phase = nullptr;
+    size_t total = 0;
+    std::condition_variable wake;
+    bool stopping = false;
+    std::thread display;
+
+    Run(unsigned threads, bool write, bool progress)
+        : jobs(threads), apply(write), show_progress(progress) {
+        if (show_progress) display = std::thread([this] {
+            std::unique_lock<std::mutex> lock(output);
+            while (!wake.wait_for(lock, std::chrono::milliseconds(200), [this] { return stopping; }))
+                if (phase) draw();
+        });
+    }
+
+    ~Run() {
+        if (!display.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(output);
+            stopping = true;
+        }
+        wake.notify_one();
+        display.join();
+    }
+
+    void draw() const { // Called with output locked.
+        const size_t n = completed.load(std::memory_order_relaxed);
+        std::string bar(20, '-');
+        if (total) std::fill_n(bar.begin(), bar.size() * n / total, '#');
+        else bar[n % bar.size()] = '>';
+        std::cerr << '\r' << phase << " [" << bar << "] " << n;
+        if (total) std::cerr << "/" << total;
+        else std::cerr << " dirs, " << scanned_images.load(std::memory_order_relaxed) << " images";
+        std::cerr << "  " << bytes.load(std::memory_order_relaxed) << " B read" << std::flush;
+    }
+
+    void begin(const char* name, size_t count = 0) {
+        if (!show_progress) return;
+        std::lock_guard<std::mutex> lock(output);
+        phase = name;
+        total = count;
+        completed.store(0, std::memory_order_relaxed);
+        draw();
+    }
+
+    void tick() {
+        if (show_progress) completed.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void finish() {
+        if (!show_progress) return;
+        std::lock_guard<std::mutex> lock(output);
+        if (phase) { draw(); std::cerr << '\n'; phase = nullptr; }
+    }
 
     void error(const std::string& detail) {
         std::lock_guard<std::mutex> lock(output);
+        if (phase) std::cerr << '\n';
         ++errors;
         std::cerr << detail << '\n';
     }
@@ -103,14 +163,22 @@ class Scanner {
 public:
     explicit Scanner(Run& run) : run_(run) {}
 
-    std::vector<File> scan(std::vector<std::string> dirs) {
+    std::vector<File> scan(const std::vector<std::string>& roots) {
+        auto dirs = roots;
+        std::set<std::string> image_dirs;
         std::map<Identity, File> files;
+        run_.begin("Scan");
         while (!dirs.empty()) {
             std::vector<Entries> batches(dirs.size());
             parallel(dirs.size(), run_.jobs, [&](size_t i) {
                 try { list(dirs[i], batches[i]); }
                 catch (const std::system_error& e) { run_.error(e.what()); }
+                run_.tick();
             });
+            if (run_.apply) {
+                for (size_t i = 0; i < dirs.size(); ++i)
+                    if (!batches[i].files.empty()) image_dirs.insert(dirs[i]);
+            }
             dirs.clear();
             for (auto& batch : batches) {
                 for (auto& dir : batch.directories) dirs.push_back(std::move(dir));
@@ -121,9 +189,23 @@ public:
                 }
             }
         }
+        run_.finish();
         std::vector<File> result;
         result.reserve(files.size());
         for (auto& entry : files) result.push_back(std::move(entry.second));
+        if (run_.apply && !result.empty()) {
+            repair_directories(image_dirs, roots);
+            run_.begin("Image access", result.size());
+            parallel(result.size(), run_.jobs, [&](size_t i) {
+                auto& file = result[i];
+                try { file.snapshot = grant_group_access(file.path, S_IRGRP | S_IWGRP, &file.snapshot); }
+                catch (const std::system_error& e) { run_.error(escape(file.path) + ": " + e.what()); }
+                run_.tick();
+            });
+            run_.finish();
+            result.erase(std::remove_if(result.begin(), result.end(),
+                [](const File& file) { return !file.snapshot.st_size; }), result.end());
+        }
         return result;
     }
 
@@ -131,6 +213,60 @@ private:
     Run& run_;
     std::set<Identity> visited_;
     std::mutex mutex_;
+
+    static std::string parent(const std::string& path) {
+        const auto i = path.rfind('/');
+        if (i == std::string::npos) return ".";
+        return i == 0 ? "/" : path.substr(0, i);
+    }
+
+    void repair_directories(const std::set<std::string>& leaves, const std::vector<std::string>& roots) {
+        std::map<std::string, std::string> input_names;
+        std::set<std::string> boundaries;
+        for (auto root : roots) {
+            while (root.size() > 1 && root.back() == '/') root.pop_back();
+            struct stat st;
+            if (lstat(root.c_str(), &st) < 0 || !S_ISDIR(st.st_mode)) continue;
+            std::unique_ptr<char, decltype(&free)> resolved(realpath(root.c_str(), nullptr), free);
+            if (resolved) {
+                input_names.emplace(root, resolved.get());
+                boundaries.insert(resolved.get());
+            }
+        }
+        // Include directories traversed by user-supplied paths containing ".."
+        // or intermediate symlinks, as well as the resolved path's ancestors.
+        std::set<std::string> spellings;
+        std::map<std::string, bool> paths;
+        auto add_spelling = [&](std::string path) {
+            while (spellings.insert(path).second) {
+                std::unique_ptr<char, decltype(&free)> resolved(realpath(path.c_str(), nullptr), free);
+                if (resolved) {
+                    std::string dir(resolved.get());
+                    while (paths.emplace(dir, false).second && dir != "/") dir = parent(dir);
+                } else {
+                    const int err = errno;
+                    run_.error(file_error(err, path, "resolve image directory").what());
+                }
+                if (path == "/" || path == ".") break;
+                path = parent(path);
+            }
+        };
+        for (const auto& path : leaves) add_spelling(path);
+        for (const auto& input : input_names)
+            if (paths.count(input.second)) add_spelling(input.first);
+        run_.begin("Directory access", paths.size());
+        // Absolute paths sort parent first. Outside the roots, only traversal
+        // is requested; listing or modifying those directories is unnecessary.
+        for (auto& entry : paths) {
+            const auto& path = entry.first;
+            entry.second = boundaries.count(path) || (path != "/" && paths.at(parent(path)));
+            const mode_t bits = S_IXGRP | (entry.second ? S_IRGRP : 0);
+            try { grant_group_access(path, bits, nullptr); }
+            catch (const std::system_error& e) { run_.error(escape(path) + ": " + e.what()); }
+            run_.tick();
+        }
+        run_.finish();
+    }
 
     void list(std::string path, Entries& out) {
         while (path.size() > 1 && path.back() == '/') path.pop_back();
@@ -168,15 +304,13 @@ private:
                 continue;
             }
             if (S_ISDIR(st.st_mode)) out.directories.push_back(prefix + name);
-            else if (S_ISREG(st.st_mode) && st.st_size > 0 && image_name(name))
+            else if (S_ISREG(st.st_mode) && (st.st_size > 0 || run_.apply) && image_name(name)) {
                 out.files.push_back({prefix + name, st});
+                if (run_.show_progress) run_.scanned_images.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 };
-
-bool same_time(timespec a, timespec b) {
-    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
-}
 
 class OpenFile {
 public:
@@ -195,9 +329,7 @@ public:
         struct stat st;
         if (fstat(fd, &st) < 0) throw file_error(errno, file.path, "fstat");
         const auto& old = file.snapshot;
-        if (!S_ISREG(st.st_mode) || st.st_dev != old.st_dev || st.st_ino != old.st_ino ||
-            st.st_size != old.st_size || !same_time(st.st_mtim, old.st_mtim) ||
-            !same_time(st.st_ctim, old.st_ctim))
+        if (!S_ISREG(st.st_mode) || !same_snapshot(st, old))
             throw file_error(ESTALE, file.path, "changed since scan");
     }
 
@@ -261,11 +393,14 @@ Groups refine(const Groups& groups, bool full, Run& run) {
         }
         for (auto file : group) tasks.push_back({i, file, 0});
     }
+    if (!tasks.empty()) run.begin(full ? "Hash" : "Sample", tasks.size());
     parallel(tasks.size(), run.jobs, [&](size_t i) {
         auto& task = tasks[i];
         try { task.hash = fingerprint(*task.file, full, run); }
         catch (const std::system_error& e) { run.error(e.what()); task.file = nullptr; }
+        run.tick();
     });
+    run.finish();
     std::map<std::pair<size_t, uint64_t>, Group> buckets;
     for (auto& task : tasks)
         if (task.file) buckets[{task.group, task.hash}].push_back(task.file);
@@ -311,11 +446,14 @@ void verify(Groups groups, Run& run) {
         for (size_t g = 0; g < groups.size(); ++g)
             for (size_t i = 1; i < groups[g].size(); ++i)
                 pairs.push_back({g, groups[g][i], Match::error});
+        run.begin("Verify", pairs.size());
         parallel(pairs.size(), run.jobs, [&](size_t i) {
             Pair& p = pairs[i];
             try { p.match = compare(*groups[p.group].front(), *p.other, run); }
             catch (const std::system_error& e) { run.error(e.what()); }
+            run.tick();
         });
+        run.finish();
         Groups remaining(groups.size());
         for (auto& p : pairs) {
             if (p.match == Match::different) remaining[p.group].push_back(p.other);
@@ -334,8 +472,8 @@ void verify(Groups groups, Run& run) {
 }
 } // namespace
 
-int deduplicate(const std::vector<std::string>& roots, unsigned jobs, bool apply) {
-    Run run(jobs, apply);
+int deduplicate(const std::vector<std::string>& roots, unsigned jobs, bool apply, bool progress) {
+    Run run(jobs, apply, progress);
     const auto start = std::chrono::steady_clock::now();
     const auto files = Scanner(run).scan(roots);
     Groups groups;

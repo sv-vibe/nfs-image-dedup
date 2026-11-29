@@ -71,9 +71,11 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--probe") == 0 && argv[2][0] != '\0')
         return probe(argv[2]);
     const char* usage =
-        "Usage: nfs-image-dedup [--dry-run | --apply] [--jobs N] [--] DIR...\n"
+        "Usage: nfs-image-dedup [--dry-run | --apply] [--jobs N] [--progress | --no-progress] [--] DIR...\n"
         "       nfs-image-dedup --probe DIR\n"
-        "Default: report exact duplicates with 16 workers. Use --apply only on a quiescent tree.\n";
+        "Default: report exact duplicates with 16 workers. Progress is shown on terminal stderr.\n"
+        "On a quiescent tree, --apply grants owning-group access and reflinks exact duplicates.\n"
+        "Group permissions: rw on images, rx on image directories, x on ancestors above roots.\n";
     if (argc == 2 && std::strcmp(argv[1], "--help") == 0) {
         std::cout << usage;
         return 0;
@@ -81,11 +83,14 @@ int main(int argc, char** argv) {
     unsigned jobs = 16;
     std::vector<std::string> roots;
     bool apply = false, dry_run = false, options = true;
+    bool progress = isatty(STDERR_FILENO);
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
         if (options && arg == "--") options = false;
         else if (options && arg == "--apply") apply = true;
         else if (options && arg == "--dry-run") dry_run = true;
+        else if (options && arg == "--progress") progress = true;
+        else if (options && arg == "--no-progress") progress = false;
         else if (options && arg == "--jobs" && i + 1 < argc) {
             char* end;
             const long n = std::strtol(argv[++i], &end, 10);
@@ -98,7 +103,7 @@ int main(int argc, char** argv) {
     }
     if (roots.empty() || (apply && dry_run)) { std::cerr << usage; return 2; }
     try {
-        return deduplicate(roots, jobs, apply);
+        return deduplicate(roots, jobs, apply, progress);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

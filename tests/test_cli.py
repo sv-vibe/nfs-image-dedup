@@ -1,5 +1,9 @@
 import os
+import pty
+import sys
 from pathlib import Path
+import stat
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +37,166 @@ class ImageDedup(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [
             f"duplicate\t{self.root}/a.PNG\t{sub}/b.jpg"])
         self.assertIn("cloned=0", result.stderr)
+
+    def test_progress_goes_to_stderr_only(self):
+        for name in ("a.jpg", "b.jpg"):
+            (self.root / name).write_bytes(b"same")
+        quiet = self.cli(self.root)
+        progress = self.cli("--progress", self.root)
+        self.assertEqual(progress.returncode, 0, progress.stderr)
+        self.assertEqual(progress.stdout, quiet.stdout)
+        self.assertIn("Scan [", progress.stderr)
+        self.assertRegex(progress.stderr, r"Verify \[#+\] 1/1")
+        self.assertNotIn("Scan [", quiet.stderr)
+
+    def test_terminal_progress_defaults_on_and_can_be_disabled(self):
+        def capture(*args):
+            master, slave = pty.openpty()
+            try:
+                result = subprocess.run([str(EXE), *args, str(self.root)], stdout=subprocess.PIPE,
+                                        stderr=slave, timeout=10)
+                self.assertEqual(result.returncode, 0)
+                return os.read(master, 4096)
+            finally:
+                os.close(slave)
+                os.close(master)
+        self.assertIn(b"Scan [", capture())
+        self.assertNotIn(b"Scan [", capture("--no-progress"))
+
+    def test_apply_repairs_only_image_paths_and_is_idempotent(self):
+        ancestor = self.root / "outer"
+        root = ancestor / "input"
+        first, second, unrelated = (root / name for name in ("first", "second", "other"))
+        for d in (first, second, unrelated):
+            d.mkdir(parents=True)
+        for d in (ancestor, root, first, second, unrelated):
+            d.chmod(0o701)
+        image = first / "photo.JpG"
+        image.write_bytes(b"unique")
+        image.chmod(0o604)
+        os.link(image, second / "alias.PNG")
+        (second / "empty.webp").touch(mode=0o600)
+        plain = unrelated / "photo.jpg.txt"
+        plain.write_bytes(b"unique")
+        plain.chmod(0o600)
+        (root / "link.png").symlink_to(plain)
+        (root / "symdir").symlink_to(unrelated)
+        paths = [ancestor, root, first, second, unrelated, image, plain, second / "empty.webp"]
+        before = [p.stat() for p in paths]
+        dry = self.cli("--dry-run", root)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual([p.stat().st_ctime_ns for p in paths], [st.st_ctime_ns for st in before])
+        applied = self.cli("--apply", root)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual([stat.S_IMODE(p.stat().st_mode) for p in paths],
+                         [0o711, 0o751, 0o751, 0o751, 0o701, 0o664, 0o600, 0o660])
+        self.assertEqual([p.stat().st_gid for p in paths], [st.st_gid for st in before])
+        self.assertEqual(plain.stat().st_ctime_ns, before[6].st_ctime_ns)
+        repaired = [p.stat().st_ctime_ns for p in paths]
+        self.assertEqual(self.cli("--apply", root).returncode, 0)
+        self.assertEqual([p.stat().st_ctime_ns for p in paths], repaired)
+
+    def test_each_input_spelling_gets_traversable_ancestors(self):
+        real = self.root / "real"
+        images = real / "input"
+        images.mkdir(parents=True)
+        (images / "only.jpg").write_bytes(b"unique")
+        alias_parent = self.root / "shortcut"
+        alias_parent.mkdir(mode=0o700)
+        (alias_parent / "link").symlink_to(real)
+        result = self.cli("--jobs", "1", "--apply", images, alias_parent / "link" / "input")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stat.S_IMODE(alias_parent.stat().st_mode), 0o710)
+
+    def test_excluded_copies_never_become_clone_targets(self):
+        paths = [self.root / name for name in ("a.jpg", "b.PNG", "c.txt", "d.jpg.bak", "noext")]
+        data = b"same bytes" * 2000
+        for path in paths:
+            path.write_bytes(data)
+            path.chmod(0o600)
+        before = [p.stat() for p in paths]
+        near = self.root / "similar.jpg"
+        different = data[:10000] + b"!" + data[10001:]
+        near.write_bytes(different)
+        near.chmod(0o660)
+        near_ctime = near.stat().st_ctime_ns
+        supported = self.cli("--probe", self.root).returncode == 0
+        result = self.cli("--apply", self.root)
+        self.assertEqual(result.returncode, 0 if supported else 1, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"{'cloned' if supported else 'duplicate'}\t{paths[0]}\t{paths[1]}"])
+        self.assertEqual(near.read_bytes(), different)
+        self.assertEqual(near.stat().st_ctime_ns, near_ctime)
+        for p, original in zip(paths, before):
+            self.assertEqual(p.stat().st_ino, original.st_ino)
+            self.assertEqual(p.read_bytes(), data)
+        for p, original in zip(paths[2:], before[2:]):
+            self.assertEqual(p.stat().st_ctime_ns, original.st_ctime_ns)
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires two unprivileged test identities")
+    def test_second_group_member_can_update_images_after_repair(self):
+        owner_uid, reader_uid, shared_gid = 10001, 10002, 11002
+
+        def identity(uid, gid, supplementary):
+            def switch():
+                os.setgroups(supplementary)
+                os.setgid(gid)
+                os.setuid(uid)
+            return switch
+
+        root = self.root / "outer" / "input"
+        sub = root / "nested"
+        sub.mkdir(parents=True)
+        image = sub / "only.jpg"
+        image.write_bytes(b"pic")
+        self.root.chmod(0o755)
+        for p in (root.parent, root, sub, image):
+            os.chown(p, owner_uid, shared_gid)
+            p.chmod(0o600 if p == image else 0o700)
+        owner = identity(owner_uid, shared_gid, [])
+        member = identity(reader_uid, 11003, [shared_gid])
+        check = [sys.executable, "-c",
+                 "import sys; f=open(sys.argv[1], 'r+b'); assert f.read()==b'pic'; f.write(b'!')",
+                 str(image)]
+        self.assertNotEqual(subprocess.run(check, preexec_fn=member, capture_output=True).returncode, 0)
+        applied = subprocess.run([str(EXE), "--apply", str(root)], preexec_fn=owner,
+                                 capture_output=True, text=True)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        subprocess.run(check, preexec_fn=member, check=True)
+        self.assertEqual(image.read_bytes(), b"pic!")
+
+        # The operator can traverse via "other" but cannot chmod this ancestor.
+        os.chown(root.parent, 0, 11004)
+        root.parent.chmod(0o701)
+        image.chmod(0o600)
+        partial = subprocess.run([str(EXE), "--apply", str(root)], preexec_fn=owner,
+                                 capture_output=True, text=True)
+        self.assertEqual(partial.returncode, 1)
+        self.assertIn(str(root.parent), partial.stderr)
+        self.assertEqual(stat.S_IMODE(root.parent.stat().st_mode), 0o701)
+        self.assertEqual(stat.S_IMODE(image.stat().st_mode), 0o660)
+
+    def test_posix_acl_grants_owning_group_without_unmasking_named_user(self):
+        import errno
+        image = self.root / "acl.jpg"
+        image.write_bytes(b"unique")
+        acl_name = "system.posix_acl_access"
+        # Owner rw, named user rw masked to r, owning group empty, mask r.
+        entries = [(1, 6, 0xffffffff), (2, 6, 12345), (4, 0, 0xffffffff),
+                   (16, 4, 0xffffffff), (32, 0, 0xffffffff)]
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+        try:
+            os.setxattr(image, acl_name, acl)
+        except OSError as e:
+            if e.errno == errno.EOPNOTSUPP:
+                self.skipTest("filesystem does not expose POSIX access ACLs")
+            raise
+        result = self.cli("--apply", self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actual = {tag: perm for tag, perm, uid in
+                  struct.iter_unpack("<HHI", os.getxattr(image, acl_name)[4:])}
+        self.assertEqual(actual[4] & actual[16], 6)
+        self.assertEqual(actual[2] & actual[16], 4)
 
     def test_unique_sizes_require_no_data_reads(self):
         for i in range(10):
@@ -118,7 +282,7 @@ class ImageDedup(unittest.TestCase):
             self.assertIn("duplicate\t", result.stdout)
         self.assertEqual(dest.read_bytes(), data)
         self.assertEqual(dest.stat().st_ino, before.st_ino)
-        self.assertEqual(dest.stat().st_mode, before.st_mode)
+        self.assertEqual(dest.stat().st_mode, before.st_mode | stat.S_IWGRP)
         self.assertEqual(dest.stat().st_nlink, 2)
         dest.write_bytes(b"updated")
         self.assertEqual(source.read_bytes(), data)
