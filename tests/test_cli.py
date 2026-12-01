@@ -19,7 +19,7 @@ class ImageDedup(unittest.TestCase):
 
     def cli(self, *args):
         return subprocess.run([str(EXE), *map(str, args)], capture_output=True,
-                              text=True, timeout=60)
+                              text=True, timeout=60, cwd=self.root)
 
     def test_exact_matches_across_nested_and_overlapping_roots(self):
         sub = self.root / "sub"
@@ -54,7 +54,7 @@ class ImageDedup(unittest.TestCase):
             master, slave = pty.openpty()
             try:
                 result = subprocess.run([str(EXE), *args, str(self.root)], stdout=subprocess.PIPE,
-                                        stderr=slave, timeout=10)
+                                        stderr=slave, timeout=10, cwd=self.root)
                 self.assertEqual(result.returncode, 0)
                 return os.read(master, 4096)
             finally:
@@ -159,7 +159,7 @@ class ImageDedup(unittest.TestCase):
                  "import sys; f=open(sys.argv[1], 'r+b'); assert f.read()==b'pic'; f.write(b'!')",
                  str(image)]
         self.assertNotEqual(subprocess.run(check, preexec_fn=member, capture_output=True).returncode, 0)
-        applied = subprocess.run([str(EXE), "--apply", str(root)], preexec_fn=owner,
+        applied = subprocess.run([str(EXE), "--apply", "--log-file", str(root / "run.log"), str(root)], preexec_fn=owner,
                                  capture_output=True, text=True)
         self.assertEqual(applied.returncode, 0, applied.stderr)
         subprocess.run(check, preexec_fn=member, check=True)
@@ -169,10 +169,10 @@ class ImageDedup(unittest.TestCase):
         os.chown(root.parent, 0, 11004)
         root.parent.chmod(0o701)
         image.chmod(0o600)
-        partial = subprocess.run([str(EXE), "--apply", str(root)], preexec_fn=owner,
+        partial = subprocess.run([str(EXE), "--apply", "--log-file", str(root / "run.log"), str(root)], preexec_fn=owner,
                                  capture_output=True, text=True)
         self.assertEqual(partial.returncode, 1)
-        self.assertIn(str(root.parent), partial.stderr)
+        self.assertIn(str(root.parent), (root / "run.log").read_text())
         self.assertEqual(stat.S_IMODE(root.parent.stat().st_mode), 0o701)
         self.assertEqual(stat.S_IMODE(image.stat().st_mode), 0o660)
 
@@ -223,7 +223,11 @@ class ImageDedup(unittest.TestCase):
             (self.root / name).write_bytes(b"same")
         result = self.cli(self.root / "missing", self.root)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("missing", result.stderr)
+        log = (self.root / "nfs-image-dedup.log").read_text()
+        self.assertNotIn("missing", result.stderr)
+        self.assertIn("missing", log.splitlines()[1])
+        self.assertIn(result.stdout, log)
+        self.assertIn(result.stderr, log)
         self.assertIn("b.jpg", result.stdout)
 
     def test_empty_files_and_symlink_roots(self):
@@ -277,7 +281,7 @@ class ImageDedup(unittest.TestCase):
             self.assertIn("cloned=1", result.stderr)
         else:
             self.assertEqual(result.returncode, 1)
-            self.assertIn("FICLONE", result.stderr)
+            self.assertIn("FICLONE", (self.root / "nfs-image-dedup.log").read_text())
             self.assertIn("duplicates=1 cloned=0", result.stderr)
             self.assertIn("duplicate\t", result.stdout)
         self.assertEqual(dest.read_bytes(), data)

@@ -13,6 +13,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <future>
+#include <fstream>
+#include <sstream>
 #include <iostream>
 #include <linux/fs.h>
 #include <map>
@@ -52,6 +54,7 @@ std::string escape(const std::string& path) {
 }
 
 struct Run {
+    std::ofstream log;
     unsigned jobs;
     bool apply;
     std::atomic<uint64_t> bytes{0};
@@ -65,8 +68,9 @@ struct Run {
     bool stopping = false;
     std::thread display;
 
-    Run(unsigned threads, bool write, bool progress)
-        : jobs(threads), apply(write), show_progress(progress) {
+    Run(unsigned threads, bool write, bool progress, const std::string& log_path)
+        : log(log_path, std::ios::app), jobs(threads), apply(write), show_progress(progress) {
+        if (!log) throw std::runtime_error("Cannot open log file: " + log_path);
         if (show_progress) display = std::thread([this] {
             std::unique_lock<std::mutex> lock(output);
             while (!wake.wait_for(lock, std::chrono::milliseconds(200), [this] { return stopping; }))
@@ -116,9 +120,8 @@ struct Run {
 
     void error(const std::string& detail) {
         std::lock_guard<std::mutex> lock(output);
-        if (phase) std::cerr << '\n';
         ++errors;
-        std::cerr << detail << '\n';
+        log << detail << '\n';
     }
 };
 
@@ -461,8 +464,11 @@ void verify(Groups groups, Run& run) {
                 ++run.duplicates;
                 const bool cloned = p.match == Match::cloned;
                 if (cloned) ++run.cloned;
-                std::cout << (cloned ? "cloned" : "duplicate") << '\t'
+                std::ostringstream report;
+                report << (cloned ? "cloned" : "duplicate") << '\t'
                           << escape(groups[p.group].front()->path) << '\t' << escape(p.other->path) << '\n';
+                run.log << report.str();
+                std::cout << report.str();
             }
         }
         groups.clear();
@@ -472,8 +478,11 @@ void verify(Groups groups, Run& run) {
 }
 } // namespace
 
-int deduplicate(const std::vector<std::string>& roots, unsigned jobs, bool apply, bool progress) {
-    Run run(jobs, apply, progress);
+int deduplicate(const std::vector<std::string>& roots, unsigned jobs, bool apply, bool progress, const std::string& log_path) {
+    Run run(jobs, apply, progress, log_path);
+    run.log << (apply ? "apply" : "dry-run");
+    for (const auto& root : roots) run.log << '\t' << escape(root);
+    run.log << '\n';
     const auto start = std::chrono::steady_clock::now();
     const auto files = Scanner(run).scan(roots);
     Groups groups;
@@ -488,7 +497,12 @@ int deduplicate(const std::vector<std::string>& roots, unsigned jobs, bool apply
     groups = refine(groups, true, run);
     verify(std::move(groups), run);
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::cerr << "images=" << files.size() << " duplicates=" << run.duplicates << " cloned=" << run.cloned
+    std::ostringstream summary;
+    summary << "images=" << files.size() << " duplicates=" << run.duplicates << " cloned=" << run.cloned
               << " bytes_read=" << run.bytes.load() << " seconds=" << elapsed << " errors=" << run.errors << '\n';
+    run.log << summary.str();
+    run.log.close();
+    std::cerr << summary.str();
+    if (!run.log) throw std::runtime_error("Cannot write log file: " + log_path);
     return run.errors ? 1 : 0;
 }

@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--probe") == 0 && argv[2][0] != '\0')
         return probe(argv[2]);
     const char* usage =
-        "Usage: nfs-image-dedup [--dry-run | --apply] [--jobs N] [--progress | --no-progress] [--] DIR...\n"
+        "Usage: nfs-image-dedup [--dry-run | --apply] [--jobs N] [--log-file PATH] [--progress | --no-progress] [--] DIR...\n"
         "       nfs-image-dedup --probe DIR\n"
         "Default: report exact duplicates with 16 workers. Progress is shown on terminal stderr.\n"
         "On a quiescent tree, --apply grants owning-group access and reflinks exact duplicates.\n"
@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
         std::cout << usage;
         return 0;
     }
+    std::string log_path = "nfs-image-dedup.log";
     unsigned jobs = 16;
     std::vector<std::string> roots;
     bool apply = false, dry_run = false, options = true;
@@ -89,6 +90,7 @@ int main(int argc, char** argv) {
         if (options && arg == "--") options = false;
         else if (options && arg == "--apply") apply = true;
         else if (options && arg == "--dry-run") dry_run = true;
+        else if (options && arg == "--log-file" && i + 1 < argc) log_path = argv[++i];
         else if (options && arg == "--progress") progress = true;
         else if (options && arg == "--no-progress") progress = false;
         else if (options && arg == "--jobs" && i + 1 < argc) {
@@ -103,7 +105,7 @@ int main(int argc, char** argv) {
     }
     if (roots.empty() || (apply && dry_run)) { std::cerr << usage; return 2; }
     try {
-        return deduplicate(roots, jobs, apply, progress);
+        return deduplicate(roots, jobs, apply, progress, log_path);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
