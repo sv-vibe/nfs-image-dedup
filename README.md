@@ -9,7 +9,7 @@
 Для сборки нужны компилятор C++11 с поддержкой потоков, GNU Make и системные заголовки Linux. Если они уже доступны, все команды выполняются от обычного пользователя. Откройте каталог, в котором у вас есть право записи, и выполните следующие команды.
 
 ```sh
-git clone https://github.com/BuckanovNikita/nfs-image-dedup.git
+git clone https://github.com/sv-vibe/nfs-image-dedup.git
 cd nfs-image-dedup
 make
 ./build/nfs-image-dedup --help
