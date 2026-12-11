@@ -38,6 +38,19 @@ class ImageDedup(unittest.TestCase):
             f"duplicate\t{self.root}/a.PNG\t{sub}/b.jpg"])
         self.assertIn("cloned=0", result.stderr)
 
+    def test_equivalent_root_spellings_keep_resolved_source(self):
+        for directory in ("a", "m", "z"):
+            (self.root / directory).mkdir()
+        for directory in ("m", "z"):
+            (self.root / directory / "photo.jpg").write_bytes(b"same")
+        expected = f"duplicate\t{self.root}/m/photo.jpg\t{self.root}/z/photo.jpg\n"
+        for jobs in ("1", "4"):
+            for roots in (("z", "m"), ("a/../z", "m", "z"), ("m", "z", "a/../z")):
+                with self.subTest(jobs=jobs, roots=roots):
+                    result = self.cli("--jobs", jobs, *roots)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+
     def test_progress_goes_to_stderr_only(self):
         for name in ("a.jpg", "b.jpg"):
             (self.root / name).write_bytes(b"same")

@@ -171,10 +171,11 @@ public:
         std::set<std::string> image_dirs;
         std::map<Identity, File> files;
         run_.begin("Scan");
+        bool scanning_roots = true;
         while (!dirs.empty()) {
             std::vector<Entries> batches(dirs.size());
             parallel(dirs.size(), run_.jobs, [&](size_t i) {
-                try { list(dirs[i], batches[i]); }
+                try { list(dirs[i], batches[i], scanning_roots); }
                 catch (const std::system_error& e) { run_.error(e.what()); }
                 run_.tick();
             });
@@ -182,6 +183,7 @@ public:
                 for (size_t i = 0; i < dirs.size(); ++i)
                     if (!batches[i].files.empty()) image_dirs.insert(dirs[i]);
             }
+            scanning_roots = false;
             dirs.clear();
             for (auto& batch : batches) {
                 for (auto& dir : batch.directories) dirs.push_back(std::move(dir));
@@ -271,7 +273,7 @@ private:
         run_.finish();
     }
 
-    void list(std::string path, Entries& out) {
+    void list(std::string path, Entries& out, bool resolve_root) {
         while (path.size() > 1 && path.back() == '/') path.pop_back();
         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
         if (fd < 0) throw file_error(errno, path, "open directory");
@@ -285,6 +287,11 @@ private:
         std::unique_ptr<DIR, Closer> dir(stream);
         struct stat st;
         if (fstat(fd, &st) < 0) throw file_error(errno, path, "fstat");
+        if (resolve_root) {
+            std::unique_ptr<char, decltype(&free)> resolved(realpath(path.c_str(), nullptr), free);
+            if (!resolved) throw file_error(errno, path, "resolve root");
+            path = resolved.get();
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!visited_.emplace(st.st_dev, st.st_ino).second) return;
